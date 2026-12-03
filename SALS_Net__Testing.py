@@ -3,114 +3,131 @@ SALS-Net: High-Throughput Inference & Phenotypic Vector Extraction Pipeline
 ===========================================================================
 Author: David et al.
 Year: 2026
-Description: This script handles fast, GPU-accelerated batch inference on label-free
-             single-cell scattering datasets. It loads a trained SALS-Net model,
-             streams grayscale images through a native TF Graph normalization pipeline, 
-             and exports precise single-cell classification probability matrices (.csv).
+Description: Handles fast GPU/CPU batch inference on label-free single-cell
+             scattering datasets. Loads a frozen SALS-Net model checkpoint,
+             streams grayscale snapshots through sample-wise min-max normalization,
+             and exports single-cell classification probability matrices (.csv).
 """
 
 import os
+os.environ["KERAS_BACKEND"] = "torch"
+os.environ["TF_CPP_MIN_LOG_LEVEL"] = "2"
+
 import numpy as np
 import pandas as pd
-import tensorflow as tf
-from tensorflow.keras.models import load_model
+import torch
+from torch.utils.data import DataLoader
+import keras
 
 # ==============================================================================
-# 1. COMPUTE HARDWARE & VRAM METRIC INITIALIZATION
+# 1. COMPUTE HARDWARE INITIALIZATION
 # ==============================================================================
-gpus = tf.config.list_physical_devices('GPU')
-if gpus:
-    print(f"Active Hardware Accelerator Detected: {gpus[0].name}")
-    for gpu in gpus:
-        # Prevent TensorFlow from locking the entirety of host VRAM arbitrarily
-        tf.config.experimental.set_memory_growth(gpu, True)
+device = "cuda" if torch.cuda.is_available() else "cpu"
+if device == "cuda":
+    print(f"Active Hardware Accelerator Detected: {torch.cuda.get_device_name(0)}")
 else:
-    print("No GPU hardware detected. Falling back to host CPU multi-threading configuration.")
+    print("No GPU hardware detected. Running batch inference on host CPU.")
 
 # ==============================================================================
 # 2. RUNTIME PARAMETERS & DIRECTORY RESOLUTION
 # ==============================================================================
-# Repository-relative directory setups for clean cloning across varying environments
 BASE_DIR = os.path.dirname(os.path.abspath(__file__)) if '__file__' in locals() else os.getcwd()
 
-#MODEL_PATH = os.path.join(BASE_DIR, 'best_sals_model_weights__trained__2.keras')
-#INPUT_FOLDER = os.path.join(BASE_DIR, 'Data', 'Test_Dataset')
-
-# Safe absolute path overrides (uncomment if targeting local machine hardware)
-MODEL_PATH = 'best_sals_model_weights__trained__2.keras' 
-INPUT_FOLDER = r'C:\Python\David\T_2026\Test\Results\Patient_2025_Test_2_T'
+# Repository-relative default paths for clean cloning across environments
+MODEL_PATH = os.path.join(BASE_DIR, "best_sals_model_weights__trained__2.keras")
+INPUT_FOLDER = os.path.join(BASE_DIR, "Data", "Test_Dataset")
 
 DIM = 150
-BATCH_SIZE = 64 
-CLASS_NAMES = ['acute stim.', 'chronic stim.']
+BATCH_SIZE = 64
 
 if not os.path.exists(MODEL_PATH):
-    raise FileNotFoundError(f"SALS-Net weight files missing at: {MODEL_PATH}. "
-                            "Please ensure weights are generated or downloaded before testing execution.")
+    raise FileNotFoundError(
+        f"SALS-Net weight file missing at: {MODEL_PATH}.\n"
+        "Please ensure the frozen checkpoint is generated or downloaded before running inference."
+    )
 
 if not os.path.exists(INPUT_FOLDER):
-    raise FileNotFoundError(f"Source evaluation directory missing at: {INPUT_FOLDER}. "
-                            "Please construct structured subdirectories corresponding to treatment labels.")
+    raise FileNotFoundError(
+        f"Source evaluation directory missing at: {INPUT_FOLDER}.\n"
+        "Please organize experimental snapshots into subdirectories corresponding to treatment/condition labels."
+    )
 
 # ==============================================================================
-# 3. HIGH-SPEED STREAMING PIPELINE WITH TF-GRAPH MIN-MAX OPTIMIZATION
+# 3. LOAD FROZEN MODEL & STREAM SNAPSHOTS WITH SAMPLE-WISE MIN-MAX SCALING
 # ==============================================================================
-print(f"Loading compiled Keras model signature from: {MODEL_PATH}...")
-model = load_model(MODEL_PATH)
+print(f"Loading frozen Keras model checkpoint from: {MODEL_PATH}...")
+model = keras.models.load_model(MODEL_PATH)
+num_outputs = model.output_shape[-1]
 
-print("Spinning up high-performance TensorFlow dataset stream pipelines...")
-dataset = tf.keras.utils.image_dataset_from_directory(
+if num_outputs == 2:
+    CLASS_NAMES = ["acute stim.", "chronic stim."]
+elif num_outputs == 3:
+    CLASS_NAMES = ["pre-stim.", "acute stim.", "chronic stim."]
+else:
+    CLASS_NAMES = [f"Class_{i}" for i in range(num_outputs)]
+
+print(f"Detected {num_outputs}-class checkpoint -> Classes: {CLASS_NAMES}")
+print("Indexing single-cell scattering snapshots...")
+
+dataset = keras.utils.image_dataset_from_directory(
     INPUT_FOLDER,
-    label_mode=None,       # No categorical labels for raw experimental screens
+    label_mode=None,       # No ground-truth categorical labels required for experimental screens
     image_size=(DIM, DIM),
     batch_size=BATCH_SIZE,
     color_mode="grayscale",
-    shuffle=False          # CRITICAL: Keep files sequentially stable to ensure name alignment
+    shuffle=False          # CRITICAL: Keep files sequentially aligned with file_paths
 )
 
-# Extract file details before structural tensor transformation loops take place
 file_paths = dataset.file_paths
 treatment_labels = [os.path.basename(os.path.dirname(p)) for p in file_paths]
 filenames = [os.path.basename(p) for p in file_paths]
 
-def tf_sample_wise_min_max(img):
-    """
-    Executes sample-wise mathematical normalization directly inside the 
-    TensorFlow computational graph to leverage localized GPU multi-processing.
-    """
-    img = tf.cast(img, tf.float32)
-    img_min = tf.reduce_min(img, axis=[0, 1, 2], keepdims=True)
-    img_max = tf.reduce_max(img, axis=[0, 1, 2], keepdims=True)
-    img_normalized = (img - img_min) / (img_max - img_min + 1e-7)
-    return img_normalized
+imgs_list = []
+for batch in dataset:
+    arr = batch.numpy().astype(np.float32)
+    # Sample-wise [0.0, 1.0] min-max normalization
+    b_min = arr.min(axis=(1, 2, 3), keepdims=True)
+    b_max = arr.max(axis=(1, 2, 3), keepdims=True)
+    arr_norm = (arr - b_min) / (b_max - b_min + 1e-7)
+    imgs_list.append(arr_norm)
 
-# Map graph operations and configure optimized buffer memory spaces
-dataset = dataset.map(tf_sample_wise_min_max).prefetch(tf.data.AUTOTUNE)
+x_eval = np.concatenate(imgs_list, axis=0)
+eval_tensor = torch.tensor(x_eval, dtype=torch.float32, device=device)
+eval_loader = DataLoader(eval_tensor, batch_size=BATCH_SIZE, shuffle=False)
 
 # ==============================================================================
-# 4. PARALLELISED BATCH INFERENCE ROUTING
+# 4. PARALLELIZED BATCH INFERENCE
 # ==============================================================================
-print(f"\nProcessing forward evaluation arrays for {len(file_paths)} single-cell elements...")
-all_preds = model.predict(dataset, verbose=1) 
+print(f"\nProcessing forward evaluation arrays for {len(file_paths)} single-cell snapshots...")
+all_preds = model.predict(eval_loader, verbose=1)
 
 # ==============================================================================
 # 5. DATA AGGREGATION & VECTOR TRANSFORMATION
 # ==============================================================================
-acute_probs = all_preds[:, 0]
-chronic_probs = all_preds[:, 1]
 class_indices = np.argmax(all_preds, axis=1)
 
-results_data = {
-    'Treatment': treatment_labels,
-    'Filename': filenames,
-    'Predicted_Class': [CLASS_NAMES[i] for i in class_indices],
-    'Acute_Prob': np.round(acute_probs, 4),
-    'Chronic_Prob': np.round(chronic_probs, 4),
-    'Verdict': ["More Acute" if a > c else "More Chronic" for a, c in zip(acute_probs, chronic_probs)]
-}
+if num_outputs == 2:
+    acute_probs = all_preds[:, 0]
+    chronic_probs = all_preds[:, 1]
+    results_data = {
+        "Treatment": treatment_labels,
+        "Filename": filenames,
+        "Predicted_Class": [CLASS_NAMES[i] for i in class_indices],
+        "Acute_Prob": np.round(acute_probs, 4),
+        "Chronic_Prob": np.round(chronic_probs, 4),
+        "Verdict": ["More Acute" if a > c else "More Chronic" for a, c in zip(acute_probs, chronic_probs)]
+    }
+else:
+    results_data = {
+        "Treatment": treatment_labels,
+        "Filename": filenames,
+        "Predicted_Class": [CLASS_NAMES[i] for i in class_indices],
+    }
+    for idx, cname in enumerate(CLASS_NAMES):
+        results_data[f"Prob_{cname}"] = np.round(all_preds[:, idx], 4)
 
 df_full = pd.DataFrame(results_data)
-df_activated = df_full.copy() # Keeps absolute synchronization with downstream dashboard code
+df_activated = df_full.copy()
 
 # ==============================================================================
 # 6. CSV DATA ARCHIVING & EXPORT SUMMARIES
@@ -124,17 +141,23 @@ df_activated.to_csv(out_activated, index=False)
 print("\n" + "=" * 60)
 print("             SALS-NET PIPELINE INFERENCE SUMMARY             ")
 print("=" * 60)
-summary = df_activated.groupby(['Treatment', 'Verdict']).size().unstack(fill_value=0)
-print(summary)
 
-print("\n--- PHENOTYPIC RESCUE EFFICIENCY (Acute % inside activated pools) ---")
-try:
-    efficiency = df_activated.groupby('Treatment')['Verdict'].value_counts(normalize=True).unstack() * 100
+if num_outputs == 2:
+    summary = df_activated.groupby(["Treatment", "Verdict"]).size().unstack(fill_value=0)
+    print(summary)
+    print("\n--- PHENOTYPIC SHIFT EFFICIENCY (Acute-like % per condition) ---")
+    efficiency = (
+        df_activated.groupby(["Treatment", "Verdict"])
+        .size()
+        .groupby(level=0)
+        .apply(lambda x: 100 * x / float(x.sum()))
+        .unstack(fill_value=0)
+    )
     print(efficiency.round(2).astype(str) + " %")
-except Exception:
-    efficiency = df_activated.groupby(['Treatment', 'Verdict']).size().groupby(level=0).apply(lambda x: 100 * x / float(x.sum())).unstack(fill_value=0)
-    print(efficiency.round(2).astype(str) + " %")
+else:
+    summary = df_full.groupby(["Treatment", "Predicted_Class"]).size().unstack(fill_value=0)
+    print(summary)
+
 print("=" * 60)
-
-print(f"\nInference operation concluded successfully.")
-print(f"    Raw matrix tracking tables saved to:\n    -> {out_full}\n    -> {out_activated}")
+print("\nInference operation concluded successfully.")
+print(f"    Raw tracking tables saved to:\n    -> {out_full}\n    -> {out_activated}")
